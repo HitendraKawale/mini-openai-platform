@@ -49,6 +49,7 @@ class OllamaClient:
             "prompt": prompt,
             "stream": False,
             "options": {
+                "num_ctx": 4096,
                 "num_predict": max_new_tokens,
                 "temperature": temperature,
             },
