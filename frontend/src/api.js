@@ -44,6 +44,8 @@ export function chatCompletion({ apiKey, content, model = "auto" }) {
       model,
       messages: [{ role: "user", content }],
       max_tokens: 256,
+      // Low but non-zero: steadier facts from small models, still not cached.
+      temperature: 0.2,
     }),
   });
 }

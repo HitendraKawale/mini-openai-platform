@@ -7,7 +7,7 @@ const KEY_STORAGE = "mini-openai-api-key";
 const EXAMPLES = {
   chat: [
     "What is the capital of France?",
-    "Explain step by step why HNSW trades recall for speed, and compare it with IVF.",
+    "Explain why the sky is blue and compare it with why sunsets look red, in two sentences.",
   ],
   rag: [
     "What does HNSW stand for?",
@@ -198,7 +198,7 @@ export default function App() {
         const result = await uploadDocument({ apiKey, file });
         append({
           role: "info",
-          text: `Indexed ${result.filename} (${result.chunk_count} chunks). Semantic cache cleared.`,
+          text: `Indexed ${result.filename} (${result.chunk_count} chunk${result.chunk_count === 1 ? "" : "s"}). Semantic cache cleared.`,
         });
       } catch (err) {
         append({ role: "error", text: `${file.name}: ${err.message}` });
