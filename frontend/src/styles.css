@@ -252,3 +252,27 @@ footer button:disabled {
   border-color: var(--accent);
   color: #fff;
 }
+
+.examples {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin: 0 auto auto;
+  max-width: 640px;
+}
+
+.examples button {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.examples button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
