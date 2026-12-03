@@ -14,7 +14,9 @@ docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required."
 
 tags=$(curl --fail --silent --max-time 5 http://127.0.0.1:11434/api/tags) \
     || fail "Ollama is not reachable on :11434. Run: ollama serve"
-for model in "$SMALL_MODEL" "$LARGE_MODEL"; do
+models=("$LARGE_MODEL")
+[ "${ROUTING_ENABLED:-true}" = "false" ] || models+=("$SMALL_MODEL")
+for model in "${models[@]}"; do
     grep -q "\"name\":\"$model\"" <<<"$tags" || fail "Model $model is missing. Run: ollama pull $model"
 done
 
@@ -27,4 +29,4 @@ if [ -z "$(docker compose -f "$COMPOSE_FILE" ps -q 2>/dev/null)" ]; then
     [ ${#busy[@]} -eq 0 ] || fail "Port(s) ${busy[*]} already in use. Find the owner with: lsof -nP -iTCP:<port> -sTCP:LISTEN"
 fi
 
-echo "preflight: Docker, Ollama ($SMALL_MODEL, $LARGE_MODEL) and ports OK."
+echo "preflight: Docker, Ollama (${models[*]}) and ports OK."

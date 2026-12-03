@@ -52,3 +52,11 @@ def test_passes_when_everything_is_available(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert "OK" in result.stdout
+
+
+def test_small_model_is_optional_when_routing_is_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROUTING_ENABLED", "false")
+
+    result = run_preflight(tmp_path, models=["phi3:latest"])
+
+    assert result.returncode == 0, result.stderr
