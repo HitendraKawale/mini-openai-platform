@@ -1,6 +1,7 @@
 import logging
 import time
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request, status
 
 from app.config import settings
@@ -23,7 +24,6 @@ async def generate_text(payload: GenerationRequest, request: Request):
         routing_enabled=settings.ROUTING_ENABLED,
         threshold=settings.ROUTING_THRESHOLD,
     )
-
     logger.info(
         "model_routing_decision",
         extra={
@@ -33,19 +33,23 @@ async def generate_text(payload: GenerationRequest, request: Request):
         },
     )
 
+    async def run(model: str) -> dict:
+        return await ollama_client.generate(
+            prompt=payload.prompt,
+            model=model,
+            max_new_tokens=payload.max_new_tokens,
+            temperature=payload.temperature,
+        )
+
     fallback_used = False
     start_time = time.perf_counter()
-
     try:
         try:
-            result = await ollama_client.generate(
-                prompt=payload.prompt,
-                max_new_tokens=payload.max_new_tokens,
-                temperature=payload.temperature,
-                do_sample=payload.do_sample,
-                model=decision.model,
-            )
-        except Exception:
+            result = await run(decision.model)
+        except httpx.TimeoutException:
+            # Retrying on the other tier would double an already long wait.
+            raise
+        except httpx.HTTPError:
             fallback = fallback_model(
                 decision.model,
                 settings.OLLAMA_SMALL_MODEL,
@@ -53,40 +57,41 @@ async def generate_text(payload: GenerationRequest, request: Request):
             )
             if fallback is None or decision.decision == "explicit":
                 raise
-
-            logger.exception(
+            logger.warning(
                 "generation_failed_falling_back",
+                exc_info=True,
                 extra={"model_name": decision.model, "fallback_model": fallback},
             )
             fallback_used = True
-            result = await ollama_client.generate(
-                prompt=payload.prompt,
-                max_new_tokens=payload.max_new_tokens,
-                temperature=payload.temperature,
-                do_sample=payload.do_sample,
-                model=fallback,
-            )
-
-        duration = time.perf_counter() - start_time
-
-        request.state.token_usage = result["usage"]
-        request.state.generation_stats = {
-            "model": result["model_name"],
-            "decision": decision.decision,
-            "fallback_used": fallback_used,
-            "duration_seconds": duration,
-        }
-
-        result["routing"] = {
-            "decision": decision.decision,
-            "difficulty": decision.difficulty,
-            "fallback_used": fallback_used,
-        }
-        return result
-
-    except Exception as exc:
+            result = await run(fallback)
+    except httpx.TimeoutException as exc:
+        logger.warning("generation_timed_out", extra={"model_name": decision.model})
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=(
+                f"Generation timed out after {settings.REQUEST_TIMEOUT_SECONDS:.0f}s. "
+                "Retry with a shorter prompt or fewer max tokens."
+            ),
+        ) from exc
+    except httpx.HTTPError as exc:
         logger.exception("generation_failed")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Generation failed: {str(exc)}",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Ollama is unavailable or failed to generate. Check that it is "
+            f"running and that {decision.model} is pulled.",
         ) from exc
+
+    request.state.token_usage = result["usage"]
+    request.state.generation_stats = {
+        "model": result["model_name"],
+        "decision": decision.decision,
+        "fallback_used": fallback_used,
+        "duration_seconds": time.perf_counter() - start_time,
+    }
+
+    result["routing"] = {
+        "decision": decision.decision,
+        "difficulty": decision.difficulty,
+        "fallback_used": fallback_used,
+    }
+    return result

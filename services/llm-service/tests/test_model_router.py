@@ -1,20 +1,4 @@
-import importlib.util
-from pathlib import Path
-
-# llm-service and rag-service both use the top-level package name "app",
-# and conftest puts rag-service on sys.path. Load the router (which is
-# dependency-free by design) directly from its file instead.
-MODULE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "services"
-    / "llm-service"
-    / "app"
-    / "services"
-    / "model_router.py"
-)
-spec = importlib.util.spec_from_file_location("model_router", MODULE_PATH)
-model_router = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(model_router)
+from app.services import model_router
 
 SMALL = "llama3.2:3b"
 LARGE = "phi3:latest"
