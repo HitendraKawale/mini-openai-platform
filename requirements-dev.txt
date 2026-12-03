@@ -1,3 +1,10 @@
+# Everything the unit tests import. sentence-transformers is deliberately
+# absent: embedding-service tests stub the model instead of downloading it.
 pytest==8.3.5
-qdrant-client==1.11.1
+fastapi==0.115.0
+pydantic==2.9.2
 httpx==0.27.2
+python-multipart==0.0.9
+python-json-logger==2.0.7
+prometheus-client==0.20.0
+qdrant-client==1.11.1

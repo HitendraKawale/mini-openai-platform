@@ -6,8 +6,10 @@ service, and grades the results:
 
 - retrieval: hit rate (recall@k) and mean reciprocal rank, judged by
   whether retrieved chunks contain the expected phrases
-- answers (optional, requires the LLM): faithfulness scored 1-5 by an
-  LLM judge comparing the generated answer to the reference answer
+- answers (optional, requires the LLM): an LLM judge scores 1-5 how well
+  each generated answer agrees with the golden reference answer. This is
+  reference agreement, not a grounding/faithfulness check, and the judge
+  is served by the same local models that wrote the answers
 
 Exits non-zero when any metric falls below its threshold, so it can be
 used as a CI quality gate:
@@ -18,7 +20,9 @@ used as a CI quality gate:
 import argparse
 import json
 import re
+import statistics
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -63,8 +67,8 @@ def parse_args() -> argparse.Namespace:
                         help="assume the corpus is already indexed")
     parser.add_argument("--min-hit-rate", type=float, default=0.0)
     parser.add_argument("--min-mrr", type=float, default=0.0)
-    parser.add_argument("--min-faithfulness", type=float, default=0.0,
-                        help="minimum average judge score (1-5 scale)")
+    parser.add_argument("--min-answer-score", type=float, default=0.0,
+                        help="minimum average LLM-judge score (1-5 scale)")
     parser.add_argument("--report", default=str(EVALS_DIR / "report.json"))
     parser.add_argument("--timeout", type=float, default=180.0)
     return parser.parse_args()
@@ -107,7 +111,6 @@ def judge_answer(client: httpx.Client, llm_url: str, query: str,
             "prompt": prompt,
             "max_new_tokens": 8,
             "temperature": 0.0,
-            "do_sample": False,
         },
     )
     response.raise_for_status()
@@ -131,11 +134,13 @@ def main() -> int:
 
         print(f"\nRunning {len(golden)} golden queries against {endpoint}")
         for item in golden:
+            started = time.perf_counter()
             response = client.post(
                 f"{args.base_url}{endpoint}",
                 json={"query": item["query"], "top_k": args.top_k},
             )
             response.raise_for_status()
+            elapsed = time.perf_counter() - started
             data = response.json()
 
             source_texts = [s["text"] for s in data["sources"]]
@@ -145,6 +150,7 @@ def main() -> int:
                 "id": item["id"],
                 "query": item["query"],
                 "hit_rank": rank,
+                "latency_seconds": round(elapsed, 4),
             }
 
             if not args.retrieval_only:
@@ -173,15 +179,19 @@ def main() -> int:
         "top_k": args.top_k,
         "hit_rate": round(hit_rate(ranks), 4),
         "mrr": round(mean_reciprocal_rank(ranks), 4),
+        "median_latency_seconds": round(
+            statistics.median(r["latency_seconds"] for r in results), 4
+        ),
     }
 
     judge_scores = [
         r["judge_score"] for r in results if r.get("judge_score") is not None
     ]
+    unparsed = sum(1 for r in results if "judge_score" in r and r["judge_score"] is None)
     if judge_scores:
-        summary["avg_faithfulness"] = round(
-            sum(judge_scores) / len(judge_scores), 4
-        )
+        summary["avg_answer_score"] = round(sum(judge_scores) / len(judge_scores), 4)
+    if unparsed:
+        summary["unparsed_judge_responses"] = unparsed
 
     report = {"summary": summary, "results": results}
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -196,11 +206,14 @@ def main() -> int:
         )
     if summary["mrr"] < args.min_mrr:
         failures.append(f"mrr {summary['mrr']} < min {args.min_mrr}")
-    if judge_scores and summary["avg_faithfulness"] < args.min_faithfulness:
-        failures.append(
-            f"avg_faithfulness {summary['avg_faithfulness']} "
-            f"< min {args.min_faithfulness}"
-        )
+    if args.min_answer_score > 0 and not args.retrieval_only:
+        if unparsed:
+            failures.append(f"{unparsed} judge responses had no 1-5 score")
+        elif summary.get("avg_answer_score", 0.0) < args.min_answer_score:
+            failures.append(
+                f"avg_answer_score {summary.get('avg_answer_score')} "
+                f"< min {args.min_answer_score}"
+            )
 
     if failures:
         print("\nQUALITY GATE FAILED:")
