@@ -110,7 +110,7 @@ async def rag_stats_middleware(request: Request, call_next):
 
     query_stats = getattr(request.state, "query_stats", None)
     if query_stats:
-        RAG_QUERIES.inc(query_stats["query_count"])
+        RAG_QUERIES.inc()
 
         if query_stats.get("cache_hit"):
             SEMANTIC_CACHE_HITS.inc()

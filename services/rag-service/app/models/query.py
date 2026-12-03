@@ -15,12 +15,26 @@ class RetrievedSource(BaseModel):
     text: str
 
 
+class RoutingInfo(BaseModel):
+    decision: str
+    difficulty: Optional[float] = None
+    fallback_used: bool = False
+
+
+class CacheMatch(BaseModel):
+    query: str
+    similarity: float
+
+
 class RagQueryResponse(BaseModel):
     answer: str
     query: str
     top_k: int
     sources: List[RetrievedSource]
+    model: Optional[str] = None
+    routing: Optional[RoutingInfo] = None
     cached: bool = False
+    cache_match: Optional[CacheMatch] = None
 
 
 class RetrieveResponse(BaseModel):

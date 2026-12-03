@@ -1,7 +1,9 @@
 import time
 
 from app.config import settings
-from app.services.semantic_cache import SemanticCache
+import pytest
+
+from app.services.semantic_cache import SemanticCache, same_question
 
 
 class FakePoint:
@@ -51,7 +53,7 @@ def test_lookup_returns_cached_answer_on_similar_query(monkeypatch):
     )
     cache = make_cache(client)
 
-    result = cache.lookup([0.1] * 4, top_k=3)
+    result = cache.lookup("what is rag?", [0.1] * 4, top_k=3)
 
     assert result is not None
     assert result["answer"] == "RAG combines retrieval with generation."
@@ -63,7 +65,7 @@ def test_lookup_returns_none_when_nothing_similar(monkeypatch):
     monkeypatch.setattr(settings, "SEMANTIC_CACHE_ENABLED", True)
     cache = make_cache(FakeQdrantClient(search_results=[]))
 
-    assert cache.lookup([0.1] * 4, top_k=3) is None
+    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3) is None
 
 
 def test_lookup_evicts_expired_entries(monkeypatch):
@@ -74,7 +76,7 @@ def test_lookup_evicts_expired_entries(monkeypatch):
     )
     cache = make_cache(client)
 
-    assert cache.lookup([0.1] * 4, top_k=3) is None
+    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3) is None
     assert len(client.deleted_selectors) == 1
 
 
@@ -85,7 +87,7 @@ def test_lookup_returns_none_when_disabled(monkeypatch):
     )
     cache = make_cache(client)
 
-    assert cache.lookup([0.1] * 4, top_k=3) is None
+    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3) is None
 
 
 def test_store_writes_point_with_payload(monkeypatch):
@@ -99,6 +101,7 @@ def test_store_writes_point_with_payload(monkeypatch):
         top_k=3,
         answer="RAG combines retrieval with generation.",
         sources=[{"document_id": "doc_1"}],
+        model="phi3:latest",
         generation_seconds=4.2,
     )
 
@@ -121,6 +124,7 @@ def test_store_is_noop_when_disabled(monkeypatch):
         top_k=3,
         answer="a",
         sources=[],
+        model=None,
         generation_seconds=1.0,
     )
 
@@ -135,3 +139,45 @@ def test_clear_deletes_all_points(monkeypatch):
     cache.clear()
 
     assert len(client.deleted_selectors) == 1
+
+
+def test_lookup_skips_a_guard_rejected_candidate_for_the_next_one(monkeypatch):
+    monkeypatch.setattr(settings, "SEMANTIC_CACHE_ENABLED", True)
+    wrong = dict(cached_payload(time.time()), query="what is not rag?", answer="wrong")
+    right = cached_payload(time.time())
+    client = FakeQdrantClient(
+        search_results=[FakePoint("p1", 0.99, wrong), FakePoint("p2", 0.97, right)]
+    )
+
+    result = make_cache(client).lookup("What is RAG?", [0.1] * 4, top_k=3)
+
+    assert result["answer"] == "RAG combines retrieval with generation."
+    assert result["matched_query"] == "what is rag?"
+
+
+# Pairs measured with all-MiniLM-L6-v2. Every one of them clears the 0.95
+# threshold, so the lexical guard decides the outcome. The HNSW pair is a
+# real paraphrase: blocking word swaps costs some legitimate hits.
+@pytest.mark.parametrize(
+    "query, cached, similarity",
+    [
+        ("What goes wrong when chunks are too small?", "What goes wrong when chunks are too large?", 0.974),
+        ("Why do consecutive chunks not overlap?", "Why do consecutive chunks overlap?", 0.990),
+        ("Why don't consecutive chunks overlap?", "Why do consecutive chunks overlap?", 0.980),
+        ("What is HNSW short for?", "What does HNSW stand for?", 0.951),
+    ],
+)
+def test_guard_rejects_word_swaps_and_negations(query, cached, similarity):
+    assert not same_question(query, cached)
+
+
+@pytest.mark.parametrize(
+    "query, cached, similarity",
+    [
+        ("what does HNSW stand for", "What does HNSW stand for?", 0.955),
+        ("When does the semantic cache get invalidated?", "When is the semantic cache invalidated?", 0.989),
+        ("What metrics evaluate retrieval quality?", "Which metrics are used to evaluate retrieval quality?", 0.975),
+    ],
+)
+def test_guard_accepts_rewordings(query, cached, similarity):
+    assert same_question(query, cached)
