@@ -58,16 +58,18 @@ async def metrics_middleware(request: Request, call_next):
     response = await call_next(request)
     duration = time.perf_counter() - start_time
 
+    # Label by route template, not raw URL: scanners probing random paths
+    # would otherwise create an unbounded number of time series.
+    route = request.scope.get("route")
+    path = route.path if route else "unmatched"
+
     REQUEST_COUNT.labels(
         method=request.method,
-        path=request.url.path,
+        path=path,
         status_code=str(response.status_code),
     ).inc()
 
-    REQUEST_LATENCY.labels(
-        method=request.method,
-        path=request.url.path,
-    ).observe(duration)
+    REQUEST_LATENCY.labels(method=request.method, path=path).observe(duration)
 
     return response
 

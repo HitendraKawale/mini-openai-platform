@@ -5,7 +5,10 @@ from typing import Any
 
 
 class TTLCache:
-    def __init__(self) -> None:
+    """In-process exact-match response cache with expiry and a size bound."""
+
+    def __init__(self, max_entries: int = 1000) -> None:
+        self.max_entries = max_entries
         self.store: dict[str, tuple[float, Any]] = {}
 
     def get(self, key: str) -> Any | None:
@@ -17,17 +20,18 @@ class TTLCache:
         if time.monotonic() >= expires_at:
             self.store.pop(key, None)
             return None
-
         return value
 
     def set(self, key: str, value: Any, ttl_seconds: int) -> None:
-        expires_at = time.monotonic() + ttl_seconds
-        self.store[key] = (expires_at, value)
+        if key not in self.store and len(self.store) >= self.max_entries:
+            # dicts keep insertion order, so this evicts the oldest entry.
+            self.store.pop(next(iter(self.store)))
+        self.store[key] = (time.monotonic() + ttl_seconds, value)
 
-    def make_key(self, namespace: str, payload: dict) -> str:
+    @staticmethod
+    def make_key(namespace: str, payload: dict) -> str:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return f"{namespace}:{digest}"
+        return f"{namespace}:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
 
 gateway_cache = TTLCache()
