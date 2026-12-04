@@ -50,6 +50,14 @@ large' answer to the 'too small' question. Negations are worse at 0.99. So a
 lexical guard now rejects any word swap or negation change. It costs some real
 paraphrase hits, and I chose that trade deliberately." Show `same_question()`.
 
+**5b. Hosted model on your own key (optional, 40 s).** Click **API keys**,
+paste an Anthropic key, pick `claude-haiku-5-5` and ask the HNSW question
+again. The answer is labelled "your key" with its cost, about $0.00003. Say:
+"The same router can send hard prompts to a hosted model. The key stays in
+this tab and goes with each request; the server never stores it. On the
+golden set, Haiku answered in 0.8 s against 2.3 s locally, for $0.11 per
+thousand answers."
+
 **6. Engineering proof (40 s).** Terminal: `make test` (89 tests, about 3 s) and
 mention the CI retrieval gate that fails the build on regressions, with PR #4
 as the example. Optionally run `python examples/openai_sdk.py`.
@@ -102,6 +110,16 @@ The prompt instructs it, and sources are returned for inspection. The LLM
 judge measures agreement with reference answers, not grounding, and I found
 it noisy when I read the answers by hand. Real grounding checks would use
 claim-level verification against the cited chunks.
+
+**How do you handle users' API keys?**
+The browser keeps the key in sessionStorage, so closing the tab clears it. It
+rides on each request as a header through the gateway to the service that
+calls the provider, which uses it for that one call. Nothing stores or logs
+it; I grepped every service's logs after a live run. The gateway's own key is
+never forwarded, malformed key headers are rejected before any call, and the
+server's daily budget only counts the server's own key. The known gap: the
+semantic cache can serve an answer generated on one visitor's key to another
+visitor asking the same question.
 
 **What was the hardest bug?**
 Phi-3 asking for 55 GB. Ollama sizes the KV cache to the model's 128k

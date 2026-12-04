@@ -60,3 +60,21 @@ def test_small_model_is_optional_when_routing_is_off(tmp_path, monkeypatch):
     result = run_preflight(tmp_path, models=["phi3:latest"])
 
     assert result.returncode == 0, result.stderr
+
+
+def test_hosted_large_tier_needs_no_local_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("LARGE_MODEL", "claude-haiku-5-5")
+
+    result = run_preflight(tmp_path, models=["llama3.2:3b"])
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_both_tiers_hosted_still_passes_on_old_bash(tmp_path, monkeypatch):
+    monkeypatch.setenv("LARGE_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("SMALL_MODEL", "gpt-5.5")
+
+    result = run_preflight(tmp_path, models=[])
+
+    assert result.returncode == 0, result.stderr
+    assert "no local models" in result.stdout

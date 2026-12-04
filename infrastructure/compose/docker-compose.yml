@@ -19,10 +19,17 @@ services:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_NUM_CTX: 4096
       ROUTING_ENABLED: ${ROUTING_ENABLED:-true}
-      OLLAMA_SMALL_MODEL: ${OLLAMA_SMALL_MODEL:-llama3.2:3b}
-      OLLAMA_LARGE_MODEL: ${OLLAMA_LARGE_MODEL:-phi3:latest}
+      # A tier named claude-* or gpt-* is served by that hosted API.
+      SMALL_MODEL: ${SMALL_MODEL:-llama3.2:3b}
+      LARGE_MODEL: ${LARGE_MODEL:-phi3:latest}
       ROUTING_THRESHOLD: 0.3
       REQUEST_TIMEOUT_SECONDS: 120
+      # Server keys are optional: visitors can send their own from the UI.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      HOSTED_MODELS: ${HOSTED_MODELS:-claude-haiku-5-5,gpt-5.5}
+      HOSTED_DAILY_BUDGET_USD: ${HOSTED_DAILY_BUDGET_USD:-0}
+      MODEL_PRICES: ${MODEL_PRICES:-}
     ports:
       - "127.0.0.1:8001:8001"
     healthcheck:
