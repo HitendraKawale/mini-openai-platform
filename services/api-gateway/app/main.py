@@ -14,6 +14,7 @@ from app.routes.chat import router as chat_router
 from app.routes.documents import router as documents_router
 from app.routes.embeddings import router as embeddings_router
 from app.routes.health import router as health_router
+from app.routes.models import router as models_router
 from app.routes.rag import router as rag_router
 
 REQUEST_COUNT = Counter(
@@ -58,16 +59,18 @@ async def metrics_middleware(request: Request, call_next):
     response = await call_next(request)
     duration = time.perf_counter() - start_time
 
+    # Label by route template, not raw URL: scanners probing random paths
+    # would otherwise create an unbounded number of time series.
+    route = request.scope.get("route")
+    path = route.path if route else "unmatched"
+
     REQUEST_COUNT.labels(
         method=request.method,
-        path=request.url.path,
+        path=path,
         status_code=str(response.status_code),
     ).inc()
 
-    REQUEST_LATENCY.labels(
-        method=request.method,
-        path=request.url.path,
-    ).observe(duration)
+    REQUEST_LATENCY.labels(method=request.method, path=path).observe(duration)
 
     return response
 
@@ -82,3 +85,4 @@ app.include_router(chat_router)
 app.include_router(embeddings_router)
 app.include_router(rag_router)
 app.include_router(documents_router)
+app.include_router(models_router)

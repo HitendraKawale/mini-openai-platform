@@ -1,5 +1,5 @@
 import logging
-import time 
+import time
 import uuid
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -26,5 +26,5 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                 "duration_seconds": round(duration, 6),
             }
         )
-        
+
         return response

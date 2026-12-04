@@ -8,107 +8,86 @@ on:
   workflow_dispatch:
 
 jobs:
-  python-checks:
+  unit-tests:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
-      - name: Install dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install test dependencies
+        run: pip install -r requirements-dev.txt
 
-      - name: Compile Python files
-        run: |
-          python -m compileall services tests
-
-      - name: Run unit tests
-        run: |
-          pytest tests -q
+      - name: Run unit tests (each service, then repo tooling)
+        run: make test PYTHON=python
 
   docker-builds:
     runs-on: ubuntu-latest
-    needs: python-checks
-
+    needs: unit-tests
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-      - name: Validate Docker Compose config
+      - name: Validate Compose config (base and prod overlay)
         run: |
-          docker compose -f infrastructure/compose/docker-compose.yml config
+          docker compose -f infrastructure/compose/docker-compose.yml config -q
+          docker compose -f infrastructure/compose/docker-compose.yml \
+                         -f infrastructure/compose/docker-compose.prod.yml config -q
 
-      - name: Build api-gateway image
+      - name: Build every image
         run: |
-          docker build -t mini-openai-api-gateway-ci ./services/api-gateway
-
-      - name: Build llm-service image
-        run: |
-          docker build -t mini-openai-llm-service-ci ./services/llm-service
-
-      - name: Build embedding-service image
-        run: |
-          docker build -t mini-openai-embedding-service-ci ./services/embedding-service
-
-      - name: Build rag-service image
-        run: |
-          docker build -t mini-openai-rag-service-ci ./services/rag-service
+          for service in api-gateway llm-service embedding-service rag-service; do
+            docker build -t "mini-openai-$service-ci" "./services/$service"
+          done
+          docker build -t mini-openai-frontend-ci ./frontend
 
   rag-quality-gate:
     runs-on: ubuntu-latest
-    needs: python-checks
-
+    needs: unit-tests
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
-      - name: Install dev dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install eval dependencies
+        run: pip install -r requirements-dev.txt
 
-      # The retrieval eval needs qdrant, embedding-service and rag-service,
-      # but not the LLM: rag-service is started with --no-deps so the
-      # Ollama-backed llm-service is not required in CI.
+      # Retrieval needs Qdrant, embedding-service and rag-service, but not the
+      # LLM, so rag-service starts with --no-deps and no Ollama runs in CI.
       - name: Start retrieval stack
         run: |
           docker compose -f infrastructure/compose/docker-compose.yml up -d --build qdrant embedding-service
           docker compose -f infrastructure/compose/docker-compose.yml up -d --build --no-deps rag-service
 
-      - name: Wait for services
+      - name: Wait for the embedding model and rag-service
         run: |
           for i in $(seq 1 60); do
-            if curl -sf http://localhost:8002/health >/dev/null \
+            if curl -sf http://localhost:8002/health | grep -q '"model_loaded":true' \
                && curl -sf http://localhost:8003/health >/dev/null; then
-              echo "services ready"
-              exit 0
+              echo "retrieval stack ready"; exit 0
             fi
             sleep 5
           done
-          echo "services did not become ready"
-          docker compose -f infrastructure/compose/docker-compose.yml logs embedding-service rag-service
-          exit 1
+          echo "retrieval stack did not become ready"; exit 1
 
+      # top_k=1: the corpus has three one-chunk documents, so at top_k=3
+      # every chunk is returned and hit rate could never drop.
       - name: Run retrieval quality gate
-        run: |
-          python evals/run_eval.py --retrieval-only --min-hit-rate 0.8 --min-mrr 0.5
+        run: python evals/run_eval.py --retrieval-only --top-k 1 --min-hit-rate 0.8
 
-      - name: Upload eval report
+      - name: Save service logs
+        if: failure()
+        run: docker compose -f infrastructure/compose/docker-compose.yml logs --no-color > service-logs.txt
+
+      - name: Upload eval report and logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: rag-eval-report
-          path: evals/report.json
+          path: |
+            evals/report.json
+            service-logs.txt
           if-no-files-found: ignore

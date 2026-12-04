@@ -2,272 +2,337 @@
 
 [![CI](https://github.com/HitendraKawale/mini-openai-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/HitendraKawale/mini-openai-platform/actions/workflows/ci.yml)
 
-A **self-evaluating LLM platform**. It serves OpenAI-style APIs for chat, embeddings and RAG — and unlike most RAG stacks, it can tell you whether its answers are good, what they cost, and when quality regresses.
+A self-hosted, OpenAI-compatible API for chat, embeddings and RAG. It runs on
+a laptop with local models (Ollama, MiniLM, Qdrant) as five FastAPI services
+behind one gateway, and the official `openai` Python SDK works against it
+unchanged. Hard prompts can go to Claude or OpenAI instead, paid by the
+server's key or by a visitor's own key pasted in the UI.
 
-<!-- SCREENSHOT SLOT 1 — hero: frontend showing a cached RAG answer (⚡ badge) with sources expanded. Ideally a short demo GIF (docs/images/demo.gif) instead of a static image. -->
-![Frontend demo](docs/images/demo.png)
+What it adds on top of a basic RAG stack:
 
-## Why this isn't another RAG demo
+- **Model routing.** A transparent heuristic sends easy prompts to `llama3.2:3b` and
+  harder ones to the large tier (`phi3` locally, or a hosted model such as
+  `claude-haiku-5-5`). Every response shows the decision, its score and its cost.
+- **Semantic cache.** A repeated or lightly reworded question is answered
+  from cache in about 50 ms instead of about 2.6 s. A lexical guard stops
+  the cache from answering a *different* question that happens to embed
+  nearby (see [why that matters](#semantic-cache)).
+- **Retrieval quality gate.** CI starts the retrieval stack, runs a golden
+  question set and fails the build if retrieval regresses.
 
-| | What it does | Why it matters |
-|---|---|---|
-| [Semantic caching](#semantic-cache) | Paraphrased queries are answered from cache without touching the LLM | Cache hits return in ~0.1s vs ~9s generated; savings are graphed in LLM-seconds |
-| [Smart model routing](#smart-model-routing) | A difficulty heuristic routes easy prompts to a small model, hard ones to a large one | Cost-aware inference with the verdict exposed in every response |
-| [CI quality gate](#rag-evaluation--quality-gate) | A golden dataset grades retrieval (recall@k, MRR) on every push | **The build fails when answer quality regresses** — regression testing for RAG |
+![Semantic cache: a reworded question hits, a different question does not](docs/images/frontend-cache-guard.png)
 
-Everything is observable: 16 Grafana panels cover traffic, latency, tokens, cache economics, retrieval quality and per-model routing.
+*"too small" scores 0.974 against the cached "too large" question but is
+answered fresh. The lowercase rewording is served from cache in 0.05 s and
+shows which question it matched.*
+
+## Quickstart
+
+Requires Docker Desktop, Python 3.11 and [Ollama](https://ollama.com) running on the host.
+
+```bash
+ollama pull llama3.2:3b && ollama pull phi3:latest
+make setup   # .venv with test dependencies
+make up      # read-only preflight, then build and start; waits until healthy
+```
+
+Open **http://localhost:8080** (API key `dev-secret-key`).
+
+- **Chat:** click the two example prompts. The first goes to `llama3.2:3b`,
+  the second to `phi3`.
+- **RAG:** use **+ docs** to upload `evals/corpus/*.txt`, click
+  *What does HNSW stand for?*, open the sources, then click the lowercase
+  repeat to get a cache hit. Then try *too large* followed by *too small*.
+
+`make down` stops everything and keeps your indexed documents.
+`make help` lists the other targets.
 
 ## Architecture
 
 ```
-        browser                          curl / any OpenAI-style client
-           │                                          │
-           ▼                                          │
- ┌──────────────────┐                                 │
- │  frontend :8080  │                                 │
- │ React SPA, nginx ├──── proxies /api/* ────┐        │
- └──────────────────┘                        ▼        ▼
-                                   ┌──────────────────────────┐
-                                   │     api-gateway :8000    │
-                                   │ auth · rate limit · cache│
-                                   │ CORS · upload caps       │
-                                   └──────┬────────────┬──────┘
-                                          │            │
-                  ┌───────────────────────┘            │
-                  ▼                                    ▼
-       ┌────────────────────┐   grounded     ┌────────────────────┐
-       │  rag-service :8003 │   prompt       │  llm-service :8001 │
-       │ chunking           ├───────────────►│ difficulty-based   │
-       │ retrieval          │                │ model router       │
-       │ semantic cache     │                │ small ⇄ large tier │
-       └────┬──────────┬────┘                └─────────┬──────────┘
-            │          │                               │
-            ▼          ▼                               ▼
- ┌──────────────────┐ ┌────────────────┐    ┌─────────────────────┐
- │ embedding-service│ │  qdrant :6333  │    │    Ollama :11434    │
- │ :8002            │ │ doc chunks +   │    │ on host (dev) or    │
- │ MiniLM-L6-v2     │ │ semantic cache │    │ in the stack (prod) │
- └──────────────────┘ └────────────────┘    └─────────────────────┘
-
- prometheus :9090 scrapes every service ───► grafana :3000 (16 panels)
+  browser ──► frontend :8080 (React, nginx proxies /api)     openai SDK / curl
+                        │                                          │
+                        └──────────────►  api-gateway :8000  ◄─────┘
+                                     auth · rate limit · response cache
+                                       │                   │
+                                       ▼                   ▼
+                          rag-service :8003  ──prompt──►  llm-service :8001
+                          chunk · retrieve                difficulty router
+                          semantic cache                  small ⇄ large tier
+                            │          │                         │
+                            ▼          ▼                         ▼
+               embedding-service   Qdrant :6333        Ollama :11434 (local)
+               :8002 MiniLM-L6     chunks + cache      Claude / OpenAI APIs (hosted)
 ```
 
 | Service | Responsibility |
 |---|---|
-| **api-gateway** :8000 | Auth (multi-key, constant-time), rate limiting, response caching, CORS, upload caps, routing |
-| **llm-service** :8001 | Generation via Ollama with difficulty-based model routing and tier fallback |
-| **embedding-service** :8002 | `all-MiniLM-L6-v2` sentence embeddings |
-| **rag-service** :8003 | Ingestion, chunking, retrieval, semantic cache, grounded generation |
-| **frontend** :8080 | React SPA; nginx proxies `/api/*` to the gateway (single origin, no CORS) |
-| **qdrant** :6333 | Vector store: document chunks + semantic cache collections |
-| **prometheus** :9090 / **grafana** :3000 | Metrics and dashboards |
+| **api-gateway** | OpenAI-shaped `/v1/chat/completions`, `/v1/embeddings`, plus `/v1/rag/query` and `/v1/documents/upload`. Bearer keys (constant-time compare), per-key sliding-window rate limit with `Retry-After`, a size-bounded cache for deterministic requests, and one place that turns downstream failures into safe 4xx/5xx messages. |
+| **llm-service** | Ollama, Anthropic and OpenAI behind one provider interface, picked by model name. Chooses the tier and falls back to the other on a fast failure (missing model, no key, refusal, budget spent), but never on a timeout. Prices hosted calls and caps the server key's daily spend. |
+| **embedding-service** | `all-MiniLM-L6-v2` (384-dim) on CPU; inference runs off the event loop. |
+| **rag-service** | `.txt`/`.md` upload, 120-word chunks with 20-word overlap, top-k retrieval, grounded prompt, semantic cache. `/retrieve` returns retrieval only, with no LLM, for CI. |
+| **frontend** | Shows the internals: serving model, routing score, cache match and similarity, sources with scores. |
 
-All ports are loopback-bound — on a public host, nothing is reachable until a reverse proxy fronts the gateway.
+Every service has `/health` (process is up; no dependency calls) and the
+LLM and RAG services have `/ready` (dependencies reachable, probes bounded
+to 2 s). All ports bind to `127.0.0.1`.
 
-<details>
-<summary>RAG request flow</summary>
+## Semantic cache
 
-```
-Client ─► API Gateway ─► RAG Service
-                           │ 1. embed query          (Embedding Service)
-                           │ 2. semantic cache lookup ──► hit? return answer + sources, no LLM call
-                           │ 3. retrieve top-k chunks (Qdrant)
-                           │ 4. build grounded prompt
-                           ▼
-                         LLM Service ─► route by difficulty: small / large model (Ollama)
-                           │
-                           ▼
-                         answer + sources + cache/routing metadata ─► Client
-```
-</details>
+Answered RAG queries are stored in a second Qdrant collection keyed by
+their embedding. A new query (same `top_k`) is served from cache when:
 
-## Quickstart
+1. its cosine similarity to a cached query is **≥ 0.95**, and
+2. a lexical check passes: a rewording may add or drop words, but may not
+   swap a content word or add or remove a negation.
 
-Requires Docker and [Ollama](https://ollama.com) on the host with the two routing tiers pulled:
+The second check exists because embedding similarity does not tell apart
+questions with opposite meanings. With this model:
 
-```bash
-ollama pull llama3.2:3b && ollama pull phi3:latest
+| Pair | Cosine | Similarity alone | With guard |
+|---|---|---|---|
+| chunks too **large** / too **small** | 0.974 | wrong answer served | miss ✅ |
+| why do chunks overlap / why do chunks **not** overlap | 0.990 | wrong answer served | miss ✅ |
+| When is the cache invalidated / When does the cache get invalidated | 0.989 | hit | hit ✅ |
+| What does HNSW stand for? / What is HNSW short for? | 0.951 | hit | miss (trade-off) |
 
-docker compose -f infrastructure/compose/docker-compose.yml up -d --build
-```
+Entries expire after 10 minutes, and any document upload clears the cache.
+The full measurements and reasoning are in
+[docs/engineering-notes.md](docs/engineering-notes.md#2-semantic-cache-high-similarity--same-question).
 
-Open **http://localhost:8080** (default API key: `dev-secret-key`) and:
+## Model routing
 
-1. **Chat mode** — ask *"What is the capital of France?"*, then *"Explain why HNSW indexes trade recall for speed"*. Compare the routing badges.
-2. **RAG mode** — upload a document (`+ doc`), ask about it, expand the sources. Ask the same thing again and watch the ⚡ cached answer land instantly.
+`score_difficulty()` produces a score in `[0, 1]` from prompt length,
+reasoning keywords (*explain, compare, why, step by step…*), number of
+questions and code markers. Below `ROUTING_THRESHOLD` (0.3) the prompt goes
+to the small tier. `"model": "auto"` enables routing, and a model name pins
+it. The heuristic was chosen over a trained classifier because it adds no
+latency, needs no labelled data and every decision can be explained.
 
-Grafana lives at http://localhost:3000 (`admin`/`admin`).
-
-## The Frontend
-
-The UI surfaces the platform's internals instead of hiding them: every answer carries badges for the serving model, the routing verdict with its difficulty score, cache status, latency, and (in RAG mode) the retrieved chunks with similarity scores.
-
-<!-- SCREENSHOT SLOT 2 — chat mode: two answers side by side, one "routed small · difficulty ~0.05", one "routed large · difficulty ~0.45". -->
 ![Routing badges in chat mode](docs/images/frontend-routing.png)
 
-<!-- SCREENSHOT SLOT 3 — RAG mode: a generated answer with sources expanded, followed by the same question answered with the ⚡ semantic cache badge. -->
-![RAG sources and semantic cache hit](docs/images/frontend-rag-cache.png)
+Limits worth knowing: it is a heuristic, so a short but hard question
+can go to the small model. On a 16 GB Mac, Ollama keeps one model resident,
+so switching tiers adds a model reload of roughly one to two seconds.
+Set `ROUTING_ENABLED=false make up` to serve everything from the large tier.
 
-## Semantic Cache
+## Hosted models and your own key
 
-Exact-match caches are useless for natural language — *"how does RAG work?"* and *"explain retrieval augmented generation"* never share a key. This platform caches at the meaning level: answered queries are stored in a dedicated Qdrant collection keyed by their **embedding**, and a new query whose cosine similarity clears the threshold is served the cached answer — skipping retrieval and generation entirely.
-
-Two safeguards keep cached answers honest: entries expire after a TTL, and **any document upload invalidates the whole cache**, because the corpus the answers were grounded in has changed.
-
-| Env (rag-service) | Default | |
-|---|---|---|
-| `SEMANTIC_CACHE_ENABLED` | `true` | |
-| `SEMANTIC_CACHE_SIMILARITY_THRESHOLD` | `0.95` | min cosine similarity for a hit |
-| `SEMANTIC_CACHE_TTL_SECONDS` | `600` | entry lifetime |
-
-## Smart Model Routing
-
-Running every prompt through the biggest model wastes compute. The llm-service scores each prompt's difficulty in `[0, 1]` with a transparent heuristic — length (RAG prompts carry retrieved context and score high), reasoning keywords (*explain / compare / why / step by step*), multi-part questions, code — and routes below-threshold prompts to the small tier. If the chosen tier fails, the request falls back to the other tier instead of erroring.
-
-The verdict ships in every response, so routing is debuggable from the client:
-
-```json
-"routing": {"decision": "routed_small", "difficulty": 0.0468, "fallback_used": false}
-```
-
-`"model": "auto"` (the default) enables routing; an explicit model name pins the request. The heuristic was chosen over an ML classifier deliberately: zero added latency, no training data needed, and every decision is explainable.
-
-| Env (llm-service) | Default | |
-|---|---|---|
-| `ROUTING_ENABLED` | `false` (`true` in compose) | |
-| `OLLAMA_SMALL_MODEL` | `llama3.2:3b` | easy prompts |
-| `OLLAMA_LARGE_MODEL` | `phi3:latest` | hard prompts |
-| `ROUTING_THRESHOLD` | `0.3` | difficulty cutoff |
-
-## RAG Evaluation & Quality Gate
-
-Most RAG projects cannot answer the question *"is it any good?"*. This one ships its own harness under `evals/`:
-
-- **`golden.jsonl`** — questions with `expected_phrases` that must appear in a retrieved chunk, plus reference answers
-- **`corpus/`** — a controlled corpus of three deliberately distinct documents, so retrieval mistakes are detectable
-- **`run_eval.py`** — uploads the corpus, runs every question, and grades **hit rate (recall@k)**, **MRR**, and optionally **faithfulness** (an LLM judge scores answers 1–5 against the reference)
+Any tier can be a hosted model: a name starting with `claude-` is served by
+the Anthropic Messages API, `gpt-` by the OpenAI Responses API, anything else
+by Ollama. To send hard prompts to Claude Haiku 5.5, copy
+`infrastructure/compose/.env.example` to `.env` and set:
 
 ```bash
-# what CI runs — no LLM required
-python evals/run_eval.py --retrieval-only --min-hit-rate 0.8 --min-mrr 0.5
-
-# full evaluation including LLM-judged answer quality
-python evals/run_eval.py --min-hit-rate 0.8 --min-mrr 0.5 --min-faithfulness 3.5
+LARGE_MODEL=claude-haiku-5-5
+ANTHROPIC_API_KEY=sk-ant-...      # optional, see below
+HOSTED_DAILY_BUDGET_USD=1.00      # stop using the server key after $1/day
 ```
 
-The `rag-quality-gate` CI job boots qdrant + embedding-service + rag-service and **fails the build** if retrieval metrics drop below thresholds. It needs no GPU and no Ollama: the rag-service exposes an LLM-free `POST /retrieve` endpoint precisely so retrieval quality can be graded in CI. The eval report is uploaded as a build artifact on every run.
+Visitors can also click **API keys** in the UI and paste their own
+Anthropic or OpenAI key. The model picker then enables the models that key
+can use. Which key pays is decided per request: the visitor's key first, then
+the server's, then the local tier. Each answer is labelled "your key" or
+"server key", with its cost.
 
-<!-- SCREENSHOT SLOT 4 (optional but high-impact) — a PR check failing with "QUALITY GATE FAILED: hit_rate ... < min 0.8". Create a branch that breaks chunking (e.g. CHUNK_SIZE_WORDS=5), open a PR, screenshot the red check. -->
-![CI failing on retrieval regression](docs/images/ci-quality-gate.png)
+How the keys are handled:
 
-## Observability
+- The browser keeps a visitor's key in `sessionStorage`, so it is gone when
+  the tab closes. It travels as an `X-Anthropic-Api-Key` / `X-OpenAI-Api-Key`
+  header from gateway to rag-service to llm-service, which uses it for that one
+  call. Nothing stores or logs it, and the gateway's own API key is never
+  forwarded downstream.
+- The gateway rejects malformed key headers before calling anything, and
+  does not echo the value back.
+- The daily budget counts only the server's key. A visitor's key is
+  theirs to spend.
+- The gateway's chat cache separates callers with and without keys. The
+  semantic cache does not: a cached RAG answer, possibly generated on someone
+  else's key, can be served to anyone who asks the same question with the same
+  model.
 
-Prometheus scrapes every service; the provisioned Grafana dashboard tells the story top-to-bottom: gateway traffic → token economics → **cache hit rate and LLM-seconds saved** → **retrieval quality** → **per-model routing**.
+Three API details shape the hosted calls. Current Claude and OpenAI reasoning
+models think before answering, and those tokens count toward the output limit,
+so each call gets 1,024 tokens of headroom above the requested answer length
+and runs at low effort. Neither accepts `temperature`, so it is not sent. Claude
+Haiku 5.5 can decline a request with `stop_reason: "refusal"` and has no
+server-side fallback, so a refusal or an empty answer falls back to the local
+tier, with the reason in `routing.fallback_reason`.
 
-<!-- SCREENSHOT SLOT 5 — Grafana rows: "Semantic Cache Hit Rate" + "LLM Time Saved by Semantic Cache" + "Retrieval Top-1 Similarity Score" + "Insufficient-Context Answer Rate". -->
-![Cache economics and retrieval quality](docs/images/grafana-cache-quality.png)
+To compare models on the golden set, with your key taken from the shell:
 
-<!-- SCREENSHOT SLOT 6 — Grafana rows: "Generations by Model" + "Generation P95 Latency by Model" + "Token Usage by Model" + "Routing Decisions". -->
-![Per-model routing dashboards](docs/images/grafana-model-routing.png)
+```bash
+ANTHROPIC_API_KEY=sk-ant-... .venv/bin/python evals/run_eval.py --skip-upload \
+  --models phi3:latest,claude-haiku-5-5
+```
 
-Metrics worth knowing about:
+This prints answer score, median latency, cost per 1,000 answers and the
+number of fallbacks for each model.
 
-| Metric | Meaning |
-|---|---|
-| `rag_semantic_cache_latency_saved_seconds_total` | LLM generation time skipped by cache hits |
-| `rag_retrieval_top_score` (histogram) | similarity of the best retrieved chunk per query |
-| `rag_insufficient_context_answers_total` | answers that admitted the context wasn't enough |
-| `llm_generations_total{model, decision}` | who served what, and why |
-| `llm_routing_fallbacks_total` | failovers between model tiers |
+## Measured results
 
-## API
+Apple M1, 16 GB RAM. Docker Desktop with 8 GB and 8 CPUs, Ollama 0.40 on
+the host, monitoring off. Default settings: `top_k=3`, `num_ctx=4096`,
+cache threshold 0.95. These are single runs on one machine, so treat them
+as indicative rather than benchmarks.
+
+| What | Result | How |
+|---|---|---|
+| End-to-end smoke test | 7/7 checks pass | `make verify-up && make verify` |
+| RAG answer, generated (10 golden questions) | median 2.6 s, range 0.9–5.1 s | `evals/run_eval.py` |
+| Same 10 questions repeated | 10/10 cache hits, median 0.05 s | `run_eval.py --skip-upload` |
+| Retrieval hit rate @1 / MRR | 1.0 / 1.0 | `make eval` (the CI gate) |
+| LLM-judge agreement with reference answers | 4.2 / 5 (noisy, see below) | `run_eval.py` without `--retrieval-only` |
+| Embedding image | 1.55 GB (was 9.9 GB) | CPU-only PyTorch |
+| Ollama memory for phi3 | ~3.8 GB (was ~55.7 GB) | explicit `num_ctx` |
+| Unit tests | 127, under 3 s, no models or network | `make test` |
+
+Local vs hosted on the same 10 golden questions (one run each, judge is local
+`llama3.2:3b`, `run_eval.py --models phi3:latest,claude-haiku-5-5,gpt-5.5`):
+
+| Model | Answer score (judge) | Median latency | Cost per 1,000 answers |
+|---|---|---|---|
+| `phi3:latest` (local) | 4.4 / 5 | 2.3 s | $0 |
+| `claude-haiku-5-5` | 4.7 / 5 | 0.8 s | $0.11 |
+| `gpt-5.5` | 4.7 / 5 | 1.4 s | not priced (set `MODEL_PRICES`) |
+
+Read by hand, the gap is small: phi3 got one answer partly wrong (why chunks
+overlap) where both hosted models were right, and only Claude gave the
+complete answer to the cache-invalidation question. The judge also scored
+identical correct answers 4 and 5, so a 0.3 difference on 10 questions is
+not a result by itself. Hosted latency includes the network round trip.
+
+How to read these numbers honestly:
+
+- The eval corpus is three short documents, one chunk each. At `top_k=3`
+  every chunk is always returned, so the CI gate runs at `top_k=1`. Even
+  so, the gate catches broken chunking or embeddings ([PR #4](https://github.com/HitendraKawale/mini-openai-platform/pull/4)
+  shows it failing), not subtle ranking drift. A larger corpus would be needed
+  for that.
+- The judge is the same local models grading their own answers. Reading
+  the 10 answers by hand, it scored a correct but incomplete answer 2/5
+  and a partly wrong one 4/5. It is reported, not gated.
+
+## Using the API
+
+The official SDK works against it (tested with `openai` 3.63):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="dev-secret-key")
+reply = client.chat.completions.create(
+    model="auto", messages=[{"role": "user", "content": "Capital of Japan?"}]
+)
+print(reply.model, reply.choices[0].message.content)   # llama3.2:3b Tokyo.
+```
+
+Full example: [examples/openai_sdk.py](examples/openai_sdk.py).
+`client.models.list()` also works: `GET /v1/models` lists the tiers and hosted
+models, with a `usable` flag for each. Streaming, tool calls and the other
+OpenAI endpoints are not implemented.
 
 <details>
-<summary>curl examples (gateway, port 8000)</summary>
+<summary>curl</summary>
 
 ```bash
-# Chat — "auto" lets the router pick; an explicit model name pins it
-curl -X POST http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer dev-secret-key" \
-  -d '{"model": "auto", "messages": [{"role": "user", "content": "Briefly explain vector databases."}], "max_tokens": 80}'
+KEY="Authorization: Bearer dev-secret-key"
 
-# Embeddings
-curl -X POST http://localhost:8000/v1/embeddings \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer dev-secret-key" \
-  -d '{"model": "sentence-transformers/all-MiniLM-L6-v2", "input": ["Embeddings power semantic search."]}'
+curl localhost:8000/v1/chat/completions -H "$KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "auto", "messages": [{"role": "user", "content": "Briefly explain vector databases."}]}'
 
-# Document upload
-curl -X POST http://localhost:8000/v1/documents/upload \
-  -H "Authorization: Bearer dev-secret-key" \
-  -F "file=@sample_rag.txt"
+curl localhost:8000/v1/embeddings -H "$KEY" -H 'Content-Type: application/json' \
+  -d '{"input": ["Embeddings power semantic search."]}'
 
-# RAG query — responses include cached status and sources with scores
-curl -X POST http://localhost:8000/v1/rag/query \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer dev-secret-key" \
-  -d '{"query": "How does retrieval augmented generation work?", "top_k": 3}'
+curl localhost:8000/v1/documents/upload -H "$KEY" -F "file=@evals/corpus/vector_databases.txt"
+
+curl localhost:8000/v1/rag/query -H "$KEY" -H 'Content-Type: application/json' \
+  -d '{"query": "What does HNSW stand for?", "top_k": 3}'
+
+# The same question on Claude, paid by your own key
+curl localhost:8000/v1/rag/query -H "$KEY" -H "X-Anthropic-Api-Key: $ANTHROPIC_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "What does HNSW stand for?", "model": "claude-haiku-5-5"}'
 ```
 </details>
 
-## Production Deployment
+Errors are short and safe to show users, for example
+`504 Generation timed out after 120s…`, `503 Vector store (Qdrant) is unavailable.`,
+`429 Rate limit exceeded. Retry in 42 seconds.` Upstream stack traces never
+reach the client.
 
-Target topology: one VPS, Docker Compose, Caddy for TLS. The base compose file binds every port to `127.0.0.1`, so **nothing is internet-reachable until you deliberately put a reverse proxy in front of the frontend** — exposing a service is an explicit act, not a default.
+## RAG sources
 
-**1. Provision.** Any VPS with ~8 GB RAM runs both CPU model tiers (`llama3.2:3b` ≈ 2 GB, `phi3` ≈ 4 GB resident). Install Docker with the compose plugin.
+![RAG answer with sources, then a cache hit](docs/images/frontend-rag-cache.png)
 
-**2. Configure secrets** — create `infrastructure/compose/.env` (compose picks it up automatically; it never enters the image):
+## Testing
 
 ```bash
-API_GATEWAY_API_KEYS=key-for-frontend,key-for-cli   # one per client, constant-time compared
-GRAFANA_ADMIN_PASSWORD=<strong password>
-CORS_ALLOWED_ORIGINS=https://demo.example.com
+make test                     # 127 unit tests, one process per service
+make verify-up && make verify # 7 end-to-end checks through the gateway
+make eval                     # retrieval gate against the running rag-service
 ```
 
-**3. Launch with the production overlay.** It runs Ollama *inside* the stack (no host install) and a one-shot job pulls both model tiers into a persistent volume on first boot:
+`make verify` uploads a synthetic document, so it refuses to run unless
+`rag-service` is on the throwaway `portfolio_verify_chunks` collection that
+`make verify-up` selects. Your own documents are never touched.
+
+CI runs the unit tests, builds every image (including the frontend),
+validates both Compose files and runs the retrieval gate, keeping
+service logs when it fails.
+
+![CI failing on a retrieval regression](docs/images/ci-quality-gate.png)
+
+## Observability (optional)
 
 ```bash
+COMPOSE_PROFILES=monitoring make up    # Prometheus :9090, Grafana :3000 (admin/admin)
+```
+
+The provisioned dashboard covers gateway traffic, token usage per model,
+cache hit rate and LLM seconds saved, best-chunk similarity per query,
+"insufficient context" answers, and routing decisions and fallbacks.
+
+![Cache and retrieval panels](docs/images/grafana-cache-quality.png)
+
+## Deploying to a VPS
+
+The production overlay runs Ollama inside the stack and pulls both models
+into a volume on first boot. Ports stay on loopback, so exposing the
+service is a deliberate step:
+
+```bash
+# infrastructure/compose/.env
+API_GATEWAY_API_KEYS=key-for-frontend,key-for-cli
+GRAFANA_ADMIN_PASSWORD=<strong password>
+CORS_ALLOWED_ORIGINS=https://demo.example.com
+
 docker compose -f infrastructure/compose/docker-compose.yml \
                -f infrastructure/compose/docker-compose.prod.yml up -d --build
 ```
 
-**4. Expose with TLS.** Point a DNS A record at the VPS and let Caddy terminate HTTPS on the host, forwarding to the loopback-bound frontend:
+Then terminate TLS on the host, for example with Caddy:
+`demo.example.com { reverse_proxy 127.0.0.1:8080 }`. The frontend proxies `/api`
+to the gateway, so one hostname serves both. About 8 GB RAM runs both
+tiers on CPU.
+
+## Limitations
+
+- Not production-hardened: single process per service, in-memory rate
+  limits and gateway cache (lost on restart, not shared across replicas),
+  API keys in environment variables.
+- No streaming, no PDF ingestion, no per-user document isolation.
+- The difficulty router and cache guard are heuristics, with their failure
+  modes documented above.
+- The daily budget for the server's key is kept in memory, so a restart
+  resets it. Set a spending limit in the provider's console as well.
+- No built-in price for OpenAI models: set `MODEL_PRICES` to see their cost.
+
+## Layout
 
 ```
-# /etc/caddy/Caddyfile
-demo.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
-
-That single hostname serves both the UI and the API — the frontend's nginx already proxies `/api/*` to the gateway internally. To share dashboards, add a second site block for Grafana (`reverse_proxy 127.0.0.1:3000`); everything else stays private.
-
-**5. Operate.** Updates are `git pull` + the same compose command; Qdrant data, Grafana state and pulled models live in named volumes and survive rebuilds. Uploads are capped at `MAX_UPLOAD_BYTES` (5 MB default) and rate limiting is per API key.
-
-> CPU inference on a VPS takes a few seconds per generated answer — which makes the semantic cache demo *better*: paraphrased questions visibly snap back in milliseconds.
-
-## Development
-
-```bash
-pip install -r requirements-dev.txt
-pytest tests -q                        # 27 unit tests: chunking, prompts, cache, router, eval metrics
-cd frontend && npm install && npm run dev   # hot-reload UI against localhost:8000
-```
-
-CI (`.github/workflows/ci.yml`) runs three jobs: unit tests, Docker builds for all services, and the retrieval quality gate.
-
-## Project Layout
-
-```
-services/
-  api-gateway/        auth, rate limiting, caching, CORS, routing
-  llm-service/        Ollama client + difficulty-based model router
-  embedding-service/  sentence-transformers embeddings
-  rag-service/        chunking, retrieval, semantic cache, generation
-frontend/             React SPA + nginx API proxy
-evals/                golden dataset, corpus, eval runner (CI quality gate)
-infrastructure/       docker compose (base + prod overlay), prometheus config
-monitoring/           provisioned Grafana dashboard (16 panels)
-tests/                unit tests
+services/<name>/app     FastAPI service          services/<name>/tests  its unit tests
+frontend/               React + nginx            evals/                 golden set, corpus, runner
+infrastructure/         compose (base + prod)    scripts/               preflight, smoke test
+monitoring/             Grafana dashboard        docs/                  engineering notes, demo guide
 ```

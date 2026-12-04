@@ -6,8 +6,10 @@ def chunk_text(
     chunk_size_words: int | None = None,
     chunk_overlap_words: int | None = None,
 ) -> list[str]:
-    chunk_size = chunk_size_words or settings.CHUNK_SIZE_WORDS
-    overlap = chunk_overlap_words or settings.CHUNK_OVERLAP_WORDS
+    chunk_size = chunk_size_words if chunk_size_words is not None else settings.CHUNK_SIZE_WORDS
+    overlap = (
+        chunk_overlap_words if chunk_overlap_words is not None else settings.CHUNK_OVERLAP_WORDS
+    )
 
     words = text.split()
     if not words:

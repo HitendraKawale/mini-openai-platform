@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 from collections import defaultdict, deque
 
@@ -8,49 +9,44 @@ from starlette.responses import JSONResponse
 
 from app.config import settings
 
+EXEMPT_PATHS = {"/health", "/metrics"}
+
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
+    """Sliding-window limit per API key (per client IP when no key is sent)."""
+
     def __init__(self, app):
         super().__init__(app)
-        self.requests = defaultdict(deque)
+        self.requests: dict[str, deque[float]] = defaultdict(deque)
         self.lock = asyncio.Lock()
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path in {"/health", "/metrics"}:
+        if request.url.path in EXEMPT_PATHS:
             return await call_next(request)
 
-        identifier = self._get_identifier(request)
         now = time.monotonic()
-        window_start = now - settings.RATE_LIMIT_WINDOW_SECONDS
+        window = settings.RATE_LIMIT_WINDOW_SECONDS
 
         async with self.lock:
-            bucket = self.requests[identifier]
-
-            while bucket and bucket[0] < window_start:
+            bucket = self.requests[self._identifier(request)]
+            while bucket and bucket[0] <= now - window:
                 bucket.popleft()
 
             if len(bucket) >= settings.RATE_LIMIT_REQUESTS:
+                retry_after = max(1, math.ceil(bucket[0] + window - now))
                 return JSONResponse(
                     status_code=429,
-                    content={
-                        "detail": (
-                            f"Rate limit exceeded: max "
-                            f"{settings.RATE_LIMIT_REQUESTS} requests per "
-                            f"{settings.RATE_LIMIT_WINDOW_SECONDS} seconds"
-                        )
-                    },
+                    headers={"Retry-After": str(retry_after)},
+                    content={"detail": f"Rate limit exceeded. Retry in {retry_after} seconds."},
                 )
-
             bucket.append(now)
 
         return await call_next(request)
 
-    def _get_identifier(self, request: Request) -> str:
-        auth_header = request.headers.get("authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.removeprefix("Bearer ").strip()
-            if token:
-                return f"token:{token}"
-
-        client_host = request.client.host if request.client else "unknown"
-        return f"ip:{client_host}"
+    @staticmethod
+    def _identifier(request: Request) -> str:
+        auth_header = request.headers.get("authorization", "")
+        token = auth_header.removeprefix("Bearer ").strip()
+        if auth_header.startswith("Bearer ") and token:
+            return f"token:{token}"
+        return f"ip:{request.client.host if request.client else 'unknown'}"

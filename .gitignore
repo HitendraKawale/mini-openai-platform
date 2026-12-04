@@ -79,3 +79,4 @@ wal/
 
 # Optional: screenshots / exports if not meant for repo
 # docs/images/*.png
+verification-report.json
