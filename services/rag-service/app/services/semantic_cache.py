@@ -43,7 +43,8 @@ def same_question(query: str, cached_query: str) -> bool:
 class SemanticCache:
     """Caches RAG answers keyed by query embedding.
 
-    A new query with the same top_k is served a cached answer, skipping
+    A new query with the same top_k and requested model is served a cached
+    answer, skipping
     retrieval and generation, when two checks pass: its cosine similarity
     to a cached query is at or above the threshold, and same_question()
     accepts the pair. Entries expire after the TTL. Every document upload
@@ -83,7 +84,9 @@ class SemanticCache:
                 extra={"collection_name": self.collection_name},
             )
 
-    def lookup(self, query: str, query_embedding: list[float], top_k: int) -> dict | None:
+    def lookup(
+        self, query: str, query_embedding: list[float], top_k: int, requested_model: str | None
+    ) -> dict | None:
         if not self.enabled or self.client is None:
             return None
 
@@ -96,10 +99,12 @@ class SemanticCache:
                 score_threshold=self.similarity_threshold,
                 query_filter=models.Filter(
                     must=[
+                        models.FieldCondition(key="top_k", match=models.MatchValue(value=top_k)),
+                        # An answer from one model is never served as another's.
                         models.FieldCondition(
-                            key="top_k",
-                            match=models.MatchValue(value=top_k),
-                        )
+                            key="requested_model",
+                            match=models.MatchValue(value=requested_model or "auto"),
+                        ),
                     ]
                 ),
             )
@@ -147,6 +152,7 @@ class SemanticCache:
         query: str,
         query_embedding: list[float],
         top_k: int,
+        requested_model: str | None,
         answer: str,
         sources: list[dict],
         model: str | None,
@@ -165,6 +171,7 @@ class SemanticCache:
                         payload={
                             "query": query,
                             "top_k": top_k,
+                            "requested_model": requested_model or "auto",
                             "answer": answer,
                             "sources": sources,
                             "model": model,

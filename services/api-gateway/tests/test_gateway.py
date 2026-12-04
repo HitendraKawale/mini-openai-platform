@@ -34,7 +34,7 @@ def downstream(monkeypatch):
     real_client = httpx.AsyncClient
 
     def transport(request):
-        body = json.loads(request.content) if request.headers.get("content-type") == "application/json" else None
+        body = json.loads(request.content) if request.headers.get("content-type") == "application/json" and request.content else None
         fake.calls.append((request.url.path, body))
         return fake.handler(request)
 
@@ -54,9 +54,9 @@ def client():
         yield test_client
 
 
-def chat(client, **overrides):
+def chat(client, headers_extra=None, **overrides):
     body = {"messages": [{"role": "user", "content": "Capital of France?"}], **overrides}
-    return client.post("/v1/chat/completions", headers=AUTH, json=body)
+    return client.post("/v1/chat/completions", headers={**AUTH, **(headers_extra or {})}, json=body)
 
 
 def test_chat_response_matches_openai_schema(client, downstream):
@@ -206,3 +206,60 @@ def test_response_cache_evicts_oldest_beyond_capacity():
 
     assert cache.get("a") is None
     assert cache.get("c") == "c"
+
+
+def test_provider_key_headers_are_forwarded_and_nothing_else(client, downstream):
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.headers))
+        return httpx.Response(200, json={**LLM_RESULT, "cost_usd": 0.00002, "key_source": "user"})
+
+    downstream.handler = handler
+    body = chat(client, headers_extra={"X-Anthropic-Api-Key": "sk-ant-user"}).json()
+
+    forwarded = seen[-1]
+    assert forwarded["x-anthropic-api-key"] == "sk-ant-user"
+    assert "authorization" not in forwarded, "the gateway key must not travel downstream"
+    assert body["cost_usd"] == 0.00002
+    assert body["key_source"] == "user"
+
+
+@pytest.mark.parametrize("bad", ["has space", "x" * 257, "semi;colon"])
+def test_malformed_provider_key_is_rejected_before_any_call(client, downstream, bad):
+    response = client.post(
+        "/v1/rag/query", headers={**AUTH, "X-OpenAI-Api-Key": bad}, json={"query": "q"}
+    )
+
+    assert response.status_code == 400
+    assert "x-openai-api-key is malformed" in response.json()["detail"]
+    assert bad not in response.text
+    assert downstream.calls == []
+
+
+def test_cached_chat_is_not_shared_between_callers_with_and_without_keys(client, downstream):
+    chat(client, temperature=0, headers_extra={"X-Anthropic-Api-Key": "sk-ant-a"})
+    chat(client, temperature=0)
+    chat(client, temperature=0, headers_extra={"X-Anthropic-Api-Key": "sk-ant-b"})
+
+    assert len(downstream.calls) == 2, "same key providers share a cache entry; none vs some do not"
+
+
+def test_rag_model_choice_is_forwarded(client, downstream):
+    client.post("/v1/rag/query", headers=AUTH, json={"query": "q", "model": "gpt-5.5"})
+
+    assert downstream.calls[-1] == ("/query", {"query": "q", "top_k": 3, "model": "gpt-5.5"})
+
+
+def test_model_list_is_openai_shaped(client, downstream):
+    downstream.handler = lambda request: httpx.Response(200, json={
+        "routing_enabled": True,
+        "models": [{"id": "claude-haiku-5-5", "provider": "anthropic", "tier": "large", "usable": False}],
+    })
+
+    body = client.get("/v1/models", headers=AUTH).json()
+
+    assert body == {"object": "list", "data": [{
+        "id": "claude-haiku-5-5", "object": "model", "created": 0,
+        "owned_by": "anthropic", "tier": "large", "usable": False,
+    }]}

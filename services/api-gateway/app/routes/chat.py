@@ -7,6 +7,7 @@ from app.middleware.auth import verify_api_key
 from app.models.chat import ChatCompletionRequest, Message
 from app.services.cache import gateway_cache
 from app.services.downstream_client import post
+from app.services.provider_keys import provider_keys
 
 router = APIRouter(prefix="/v1/chat", tags=["chat"])
 
@@ -21,6 +22,7 @@ def to_prompt(messages: list[Message]) -> str:
 
 @router.post("/completions", dependencies=[Depends(verify_api_key)])
 async def chat_completions(payload: ChatCompletionRequest, request: Request):
+    keys = provider_keys(request)
     downstream_payload = {
         "prompt": to_prompt(payload.messages),
         "max_new_tokens": payload.max_tokens,
@@ -31,7 +33,11 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
     # Only deterministic requests are cached: replaying one sampled answer
     # for every temperature > 0 request would hide that answers vary.
     cacheable = settings.CACHE_ENABLED and payload.temperature == 0
-    cache_key = gateway_cache.make_key("chat", downstream_payload)
+    # Which providers the caller brought keys for changes routing, so it is part
+    # of the key. The key values never are.
+    cache_key = gateway_cache.make_key(
+        "chat", {**downstream_payload, "key_providers": sorted(keys)}
+    )
     if cacheable and (cached := gateway_cache.get(cache_key)) is not None:
         return cached
 
@@ -40,6 +46,7 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
         service="LLM service",
         request_id=request.state.request_id,
         json=downstream_payload,
+        extra_headers=keys,
     )
 
     usage = result["usage"]
@@ -60,8 +67,11 @@ async def chat_completions(payload: ChatCompletionRequest, request: Request):
             "completion_tokens": usage["output_tokens"],
             "total_tokens": usage["total_tokens"],
         },
-        # Not part of the OpenAI schema: shows why this model served the request.
+        # Not part of the OpenAI schema: why this model served the request,
+        # what it cost, and whose key paid ("user", "server", or null if local).
         "routing": result.get("routing"),
+        "cost_usd": result.get("cost_usd"),
+        "key_source": result.get("key_source"),
     }
 
     if cacheable:

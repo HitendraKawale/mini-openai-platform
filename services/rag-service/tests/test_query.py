@@ -23,15 +23,18 @@ client = TestClient(app)
 @pytest.fixture
 def stack(monkeypatch):
     """Fake embedding service, LLM service and Qdrant at the route boundary."""
-    state = {"chunks": [CHUNK], "cache": None, "stored": [], "threads": set()}
+    state = {"chunks": [CHUNK], "cache": None, "stored": [], "threads": set(), "llm_calls": [], "lookups": []}
 
     async def embed_texts(texts):
         return [[0.1] * 384 for _ in texts]
 
-    async def generate_answer(prompt):
+    async def generate_answer(prompt, model=None, key_headers=None):
+        state["llm_calls"].append({"model": model, "key_headers": key_headers})
         return {
             "generated_text": "In the violet cabinet.",
             "model_name": "phi3:latest",
+            "cost_usd": 0.0,
+            "key_source": None,
             "routing": {"decision": "routed_large", "difficulty": 0.62, "fallback_used": False},
         }
 
@@ -44,7 +47,11 @@ def stack(monkeypatch):
     monkeypatch.setattr(query, "generate_answer", generate_answer)
     monkeypatch.setattr(vector_store, "search", search)
     monkeypatch.setattr(vector_store, "add_document_chunks", lambda **kw: None)
-    monkeypatch.setattr(semantic_cache, "lookup", lambda q, e, top_k: state["cache"])
+    def lookup(query, embedding, top_k, requested_model):
+        state["lookups"].append(requested_model)
+        return state["cache"]
+
+    monkeypatch.setattr(semantic_cache, "lookup", lookup)
     monkeypatch.setattr(semantic_cache, "store", lambda **kw: state["stored"].append(kw))
     monkeypatch.setattr(semantic_cache, "clear", lambda: state.update(cleared=True))
     return state
@@ -79,7 +86,7 @@ def test_cache_hit_skips_generation_and_shows_the_match(stack, monkeypatch):
         "generation_seconds": 3.0,
     }
 
-    async def fail(prompt):
+    async def fail(prompt, model=None, key_headers=None):
         raise AssertionError("cache hit called the LLM")
 
     monkeypatch.setattr(query, "generate_answer", fail)
@@ -168,3 +175,29 @@ def test_liveness_calls_no_dependency(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "get", lambda *a, **k: pytest.fail("network call"))
 
     assert client.get("/health").json() == {"status": "ok", "service": "rag-service"}
+
+
+def test_model_choice_and_callers_keys_reach_the_llm_service(stack):
+    client.post(
+        "/query",
+        json={"query": "Where is the token?", "model": "claude-haiku-5-5"},
+        headers={"X-Anthropic-Api-Key": "sk-ant-user", "Authorization": "Bearer gateway-key"},
+    )
+
+    call = stack["llm_calls"][-1]
+    assert call["model"] == "claude-haiku-5-5"
+    assert call["key_headers"] == {"x-anthropic-api-key": "sk-ant-user"}
+    assert stack["lookups"] == ["claude-haiku-5-5"]
+    assert stack["stored"][-1]["requested_model"] == "claude-haiku-5-5"
+
+
+def test_cache_hit_costs_nothing(stack):
+    stack["cache"] = {
+        "answer": "a", "sources": [], "model": "claude-haiku-5-5",
+        "matched_query": "q", "similarity": 0.99, "generation_seconds": 1.0,
+    }
+
+    body = client.post("/query", json={"query": "q"}).json()
+
+    assert body["cached"] is True
+    assert body["cost_usd"] == 0.0

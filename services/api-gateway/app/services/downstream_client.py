@@ -14,19 +14,20 @@ logger = logging.getLogger(__name__)
 PASSTHROUGH_STATUSES = {400, 413, 502, 503, 504}
 
 
-async def post(
+async def call(
+    method: str,
     url: str,
     service: str,
     request_id: str,
     json: dict | None = None,
     files: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict:
-    """POST to an internal service, translating failures into HTTPExceptions."""
+    """Call an internal service, translating failures into HTTPExceptions."""
+    headers = {"X-Request-ID": request_id, **(extra_headers or {})}
     try:
         async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(
-                url, json=json, files=files, headers={"X-Request-ID": request_id}
-            )
+            response = await client.request(method, url, json=json, files=files, headers=headers)
             response.raise_for_status()
             return response.json()
     except httpx.HTTPError as exc:
@@ -36,6 +37,14 @@ async def post(
             extra={"service": service, "request_id": request_id},
         )
         raise downstream_error(exc, service) from exc
+
+
+async def post(url: str, service: str, request_id: str, **kwargs) -> dict:
+    return await call("POST", url, service, request_id, **kwargs)
+
+
+async def get(url: str, service: str, request_id: str, **kwargs) -> dict:
+    return await call("GET", url, service, request_id, **kwargs)
 
 
 def downstream_error(exc: httpx.HTTPError, service: str) -> HTTPException:

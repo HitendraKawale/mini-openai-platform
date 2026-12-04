@@ -20,6 +20,7 @@ class FakeQdrantClient:
         self.deleted_selectors: list = []
 
     def search(self, **kwargs):
+        self.last_filter = kwargs.get("query_filter")
         return self.search_results
 
     def upsert(self, collection_name, points, wait=False):
@@ -53,7 +54,7 @@ def test_lookup_returns_cached_answer_on_similar_query(monkeypatch):
     )
     cache = make_cache(client)
 
-    result = cache.lookup("what is rag?", [0.1] * 4, top_k=3)
+    result = cache.lookup("what is rag?", [0.1] * 4, top_k=3, requested_model=None)
 
     assert result is not None
     assert result["answer"] == "RAG combines retrieval with generation."
@@ -65,7 +66,7 @@ def test_lookup_returns_none_when_nothing_similar(monkeypatch):
     monkeypatch.setattr(settings, "SEMANTIC_CACHE_ENABLED", True)
     cache = make_cache(FakeQdrantClient(search_results=[]))
 
-    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3) is None
+    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3, requested_model=None) is None
 
 
 def test_lookup_evicts_expired_entries(monkeypatch):
@@ -76,7 +77,7 @@ def test_lookup_evicts_expired_entries(monkeypatch):
     )
     cache = make_cache(client)
 
-    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3) is None
+    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3, requested_model=None) is None
     assert len(client.deleted_selectors) == 1
 
 
@@ -87,7 +88,7 @@ def test_lookup_returns_none_when_disabled(monkeypatch):
     )
     cache = make_cache(client)
 
-    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3) is None
+    assert cache.lookup("what is rag?", [0.1] * 4, top_k=3, requested_model=None) is None
 
 
 def test_store_writes_point_with_payload(monkeypatch):
@@ -99,6 +100,7 @@ def test_store_writes_point_with_payload(monkeypatch):
         query="what is rag?",
         query_embedding=[0.1] * 4,
         top_k=3,
+        requested_model="claude-haiku-5-5",
         answer="RAG combines retrieval with generation.",
         sources=[{"document_id": "doc_1"}],
         model="phi3:latest",
@@ -109,6 +111,7 @@ def test_store_writes_point_with_payload(monkeypatch):
     payload = client.upserted_points[0].payload
     assert payload["query"] == "what is rag?"
     assert payload["top_k"] == 3
+    assert payload["requested_model"] == "claude-haiku-5-5"
     assert payload["generation_seconds"] == 4.2
     assert payload["created_at"] <= time.time()
 
@@ -122,6 +125,7 @@ def test_store_is_noop_when_disabled(monkeypatch):
         query="q",
         query_embedding=[0.1] * 4,
         top_k=3,
+        requested_model=None,
         answer="a",
         sources=[],
         model=None,
@@ -149,7 +153,7 @@ def test_lookup_skips_a_guard_rejected_candidate_for_the_next_one(monkeypatch):
         search_results=[FakePoint("p1", 0.99, wrong), FakePoint("p2", 0.97, right)]
     )
 
-    result = make_cache(client).lookup("What is RAG?", [0.1] * 4, top_k=3)
+    result = make_cache(client).lookup("What is RAG?", [0.1] * 4, top_k=3, requested_model=None)
 
     assert result["answer"] == "RAG combines retrieval with generation."
     assert result["matched_query"] == "what is rag?"
@@ -181,3 +185,13 @@ def test_guard_rejects_word_swaps_and_negations(query, cached, similarity):
 )
 def test_guard_accepts_rewordings(query, cached, similarity):
     assert same_question(query, cached)
+
+
+def test_lookup_only_matches_answers_from_the_same_requested_model(monkeypatch):
+    monkeypatch.setattr(settings, "SEMANTIC_CACHE_ENABLED", True)
+    client = FakeQdrantClient()
+
+    make_cache(client).lookup("q", [0.1] * 4, top_k=3, requested_model=None)
+
+    conditions = {c.key: c.match.value for c in client.last_filter.must}
+    assert conditions == {"top_k": 3, "requested_model": "auto"}

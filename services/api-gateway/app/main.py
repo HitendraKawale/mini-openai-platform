@@ -14,6 +14,7 @@ from app.routes.chat import router as chat_router
 from app.routes.documents import router as documents_router
 from app.routes.embeddings import router as embeddings_router
 from app.routes.health import router as health_router
+from app.routes.models import router as models_router
 from app.routes.rag import router as rag_router
 
 REQUEST_COUNT = Counter(
@@ -84,3 +85,4 @@ app.include_router(chat_router)
 app.include_router(embeddings_router)
 app.include_router(rag_router)
 app.include_router(documents_router)
+app.include_router(models_router)

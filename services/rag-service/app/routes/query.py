@@ -7,7 +7,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.models.query import RagQueryRequest, RagQueryResponse, RetrieveResponse
-from app.services.clients import downstream_error, embed_texts, generate_answer
+from app.services.clients import downstream_error, embed_texts, forwarded_keys, generate_answer
 from app.services.prompt_builder import build_rag_prompt
 from app.services.semantic_cache import semantic_cache
 from app.services.store import vector_store
@@ -71,7 +71,7 @@ async def rag_query(payload: RagQueryRequest, request: Request):
     query_embedding = await embed_query(payload.query)
 
     cached = await run_in_threadpool(
-        semantic_cache.lookup, payload.query, query_embedding, top_k
+        semantic_cache.lookup, payload.query, query_embedding, top_k, payload.model
     )
     if cached is not None:
         logger.info(
@@ -88,6 +88,7 @@ async def rag_query(payload: RagQueryRequest, request: Request):
             "top_k": top_k,
             "sources": cached["sources"],
             "model": cached["model"],
+            "cost_usd": 0.0,
             "cached": True,
             "cache_match": {
                 "query": cached["matched_query"],
@@ -100,7 +101,9 @@ async def rag_query(payload: RagQueryRequest, request: Request):
 
     generation_start = time.perf_counter()
     try:
-        generation = await generate_answer(prompt)
+        generation = await generate_answer(
+            prompt, model=payload.model, key_headers=forwarded_keys(request.headers)
+        )
     except httpx.HTTPError as exc:
         logger.exception("llm_service_failed")
         raise downstream_error(exc, "LLM service") from exc
@@ -113,6 +116,7 @@ async def rag_query(payload: RagQueryRequest, request: Request):
         query=payload.query,
         query_embedding=query_embedding,
         top_k=top_k,
+        requested_model=payload.model,
         answer=answer,
         sources=sources,
         model=generation["model_name"],
@@ -131,6 +135,8 @@ async def rag_query(payload: RagQueryRequest, request: Request):
         "sources": sources,
         "model": generation["model_name"],
         "routing": generation.get("routing"),
+        "cost_usd": generation.get("cost_usd"),
+        "key_source": generation.get("key_source"),
         "cached": False,
     }
 

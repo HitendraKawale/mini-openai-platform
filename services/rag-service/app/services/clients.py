@@ -19,8 +19,22 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     return [item["embedding"] for item in data["data"]]
 
 
-async def generate_answer(prompt: str, max_new_tokens: int = 160) -> dict:
-    """Returns llm-service's response: generated_text, model_name, usage, routing."""
+# Callers' own provider keys, passed through to llm-service untouched.
+KEY_HEADERS = ("x-anthropic-api-key", "x-openai-api-key")
+
+
+def forwarded_keys(headers) -> dict[str, str]:
+    return {name: headers[name] for name in KEY_HEADERS if headers.get(name)}
+
+
+async def generate_answer(
+    prompt: str,
+    model: str | None = None,
+    key_headers: dict[str, str] | None = None,
+    max_new_tokens: int = 160,
+) -> dict:
+    """Returns llm-service's response: generated_text, model_name, usage,
+    cost_usd, key_source and routing."""
     async with httpx.AsyncClient(timeout=settings.REQUEST_TIMEOUT_SECONDS) as client:
         response = await client.post(
             f"{settings.LLM_SERVICE_URL}/generate",
@@ -28,7 +42,9 @@ async def generate_answer(prompt: str, max_new_tokens: int = 160) -> dict:
                 "prompt": prompt,
                 "max_new_tokens": max_new_tokens,
                 "temperature": 0.2,
+                "model": model,
             },
+            headers=key_headers or {},
         )
         response.raise_for_status()
         return response.json()
