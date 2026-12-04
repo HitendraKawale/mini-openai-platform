@@ -276,3 +276,48 @@ footer button:disabled {
   border-color: var(--accent);
   color: var(--text);
 }
+
+.model,
+.keys-toggle {
+  background: var(--panel);
+  border: 0;
+  border-radius: 8px;
+  color: var(--text);
+  padding: 7px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.keys-toggle.active {
+  color: var(--accent);
+}
+
+.provider-keys {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.provider-keys label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.provider-keys .key {
+  width: 220px;
+}
+
+.model {
+  max-width: 200px;
+}
+
+.provider-keys p {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 12px;
+}

@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { chatCompletion, getHealth, ragQuery, uploadDocument } from "./api.js";
+import { chatCompletion, getHealth, listModels, ragQuery, uploadDocument } from "./api.js";
 
 const KEY_STORAGE = "mini-openai-api-key";
+// Visitors' own Anthropic/OpenAI keys live in sessionStorage: they survive a
+// reload but are gone when the tab closes.
+const PROVIDER_KEYS_STORAGE = "mini-openai-provider-keys";
+
+function readProviderKeys() {
+  try {
+    return JSON.parse(sessionStorage.getItem(PROVIDER_KEYS_STORAGE)) || {};
+  } catch {
+    return {};
+  }
+}
 
 // One click per demo beat. RAG examples assume evals/corpus/*.txt is uploaded.
 const EXAMPLES = {
@@ -79,6 +90,42 @@ function CacheBadge({ meta }) {
   );
 }
 
+function CostBadges({ meta }) {
+  return (
+    <>
+      {meta.costUsd > 0 && <Badge tone="gray">${meta.costUsd.toFixed(6)}</Badge>}
+      {meta.keySource === "user" && <Badge tone="blue">your key</Badge>}
+      {meta.keySource === "server" && <Badge tone="gray">server key</Badge>}
+    </>
+  );
+}
+
+function ProviderKeys({ keys, onChange }) {
+  const field = (provider, label) => (
+    <label>
+      <span>{label}</span>
+      <input
+        className="key"
+        type="password"
+        autoComplete="off"
+        placeholder="paste key"
+        value={keys[provider] || ""}
+        onChange={(e) => onChange({ ...keys, [provider]: e.target.value })}
+      />
+    </label>
+  );
+  return (
+    <div className="provider-keys">
+      {field("anthropic", "Anthropic")}
+      {field("openai", "OpenAI")}
+      <p>
+        Kept in this tab until you close it. The server passes it to Anthropic or OpenAI with
+        your requests and never stores it.
+      </p>
+    </div>
+  );
+}
+
 function Message({ message }) {
   if (message.role === "user") {
     return <div className="msg msg-user">{message.text}</div>;
@@ -99,6 +146,7 @@ function Message({ message }) {
       <div className="meta">
         <CacheBadge meta={meta} />
         <RoutingBadges routing={meta.routing} model={meta.model} />
+        <CostBadges meta={meta} />
         {meta.latencyMs != null && (
           <Badge tone="gray">{(meta.latencyMs / 1000).toFixed(2)}s</Badge>
         )}
@@ -117,12 +165,35 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [busy, setBusy] = useState(false);
   const [healthy, setHealthy] = useState(null);
+  const [providerKeys, setProviderKeys] = useState(readProviderKeys);
+  const [showKeys, setShowKeys] = useState(false);
+  const [models, setModels] = useState([]);
+  const [model, setModel] = useState("auto");
   const fileRef = useRef(null);
   const bottomRef = useRef(null);
 
   useEffect(() => {
     localStorage.setItem(KEY_STORAGE, apiKey);
   }, [apiKey]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(PROVIDER_KEYS_STORAGE, JSON.stringify(providerKeys));
+    } catch {
+      // storage blocked: keys stay in memory for this page
+    }
+  }, [providerKeys]);
+
+  // Which models can serve depends on the keys the visitor has given.
+  useEffect(() => {
+    let cancelled = false;
+    listModels({ apiKey, providerKeys })
+      .then((list) => !cancelled && setModels(list.data))
+      .catch(() => !cancelled && setModels([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [apiKey, providerKeys]);
 
   useEffect(() => {
     let cancelled = false;
@@ -143,6 +214,8 @@ export default function App() {
   }, [messages]);
 
   const append = (message) => setMessages((prev) => [...prev, message]);
+  const tierName = (tier) =>
+    models.find((m) => m.tier === tier)?.id ?? `the ${tier} model`;
 
   async function send(text = input.trim()) {
     if (!text || busy) return;
@@ -154,7 +227,7 @@ export default function App() {
     const started = performance.now();
     try {
       if (mode === "rag") {
-        const result = await ragQuery({ apiKey, query: text });
+        const result = await ragQuery({ apiKey, providerKeys, model, query: text });
         append({
           role: "assistant",
           text: result.answer,
@@ -163,18 +236,22 @@ export default function App() {
             cacheMatch: result.cache_match,
             model: result.model,
             routing: result.routing,
+            costUsd: result.cost_usd,
+            keySource: result.key_source,
             sources: result.sources,
             latencyMs: performance.now() - started,
           },
         });
       } else {
-        const result = await chatCompletion({ apiKey, content: text });
+        const result = await chatCompletion({ apiKey, providerKeys, model, content: text });
         append({
           role: "assistant",
           text: result.choices[0].message.content,
           meta: {
             model: result.model,
             routing: result.routing,
+            costUsd: result.cost_usd,
+            keySource: result.key_source,
             latencyMs: performance.now() - started,
           },
         });
@@ -232,6 +309,26 @@ export default function App() {
               Chat
             </button>
           </div>
+          <select
+            className="model"
+            aria-label="Model"
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+          >
+            <option value="auto">Auto</option>
+            {models.map((m) => (
+              <option key={m.id} value={m.id} disabled={!m.usable}>
+                {m.usable ? m.id : `${m.id} (needs a key)`}
+              </option>
+            ))}
+          </select>
+          <button
+            className={`keys-toggle ${showKeys ? "active" : ""}`}
+            onClick={() => setShowKeys((open) => !open)}
+            aria-expanded={showKeys}
+          >
+            API keys
+          </button>
           <input
             className="key"
             type="password"
@@ -242,6 +339,7 @@ export default function App() {
           />
         </div>
       </header>
+      {showKeys && <ProviderKeys keys={providerKeys} onChange={setProviderKeys} />}
 
       <main>
         {messages.length === 0 && (
@@ -249,7 +347,7 @@ export default function App() {
             <p>
               {mode === "rag"
                 ? "Upload .txt or .md files with + docs, then ask about them. Answers cite the chunks they used. Asking the same question again, even reworded slightly, is answered from the semantic cache."
-                : "Easy prompts go to llama3.2:3b and harder ones to phi3. Each answer shows which model served it and the difficulty score behind that choice."}
+                : `Easy prompts go to ${tierName("small")} and harder ones to ${tierName("large")}. Each answer shows which model served it and the difficulty score behind that choice.`}
             </p>
           </div>
         )}
