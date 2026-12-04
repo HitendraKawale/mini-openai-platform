@@ -25,6 +25,7 @@ class RoutingInfo(BaseModel):
     decision: str
     difficulty: Optional[float] = None
     fallback_used: bool = False
+    fallback_reason: Optional[str] = None
 
 
 class GenerationResponse(BaseModel):
@@ -32,5 +33,10 @@ class GenerationResponse(BaseModel):
 
     generated_text: str
     model_name: str
+    provider: str
+    # Whose key paid for a hosted model: "user" or "server"; None for local models.
+    key_source: Optional[str] = None
     usage: TokenUsage
+    # 0 for local models, None when a hosted model has no known price.
+    cost_usd: Optional[float] = None
     routing: Optional[RoutingInfo] = None

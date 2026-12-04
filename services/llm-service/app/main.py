@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from starlette.responses import Response
 
+from app import providers
 from app.config import settings
 from app.logging_config import configure_logging
 from app.middleware.request_context import RequestContextMiddleware
@@ -46,11 +47,18 @@ ROUTING_FALLBACKS = Counter(
     "Generations that fell back to the other model tier after a failure",
 )
 
+GENERATION_COST = Counter(
+    "llm_cost_usd_total",
+    "Spend on hosted model generations in USD, by model",
+    ["model"],
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging(settings.LOG_LEVEL)
     yield
+    await providers.close()
 
 
 app = FastAPI(
@@ -105,6 +113,8 @@ async def token_metrics_middleware(request: Request, call_next):
         )
         if generation_stats.get("fallback_used"):
             ROUTING_FALLBACKS.inc()
+        if generation_stats.get("cost_usd"):
+            GENERATION_COST.labels(model=model).inc(generation_stats["cost_usd"])
 
     return response
 
